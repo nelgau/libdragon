@@ -560,7 +560,7 @@ int mixer_play(waveform_t *wave, int priority);
 void mixer_ch_set_limits(int ch, int max_bits, float max_frequency, int max_buf_sz);
 
 /**
- * @brief Make a channel's sample buffers now, sized for a waveform, and keep them.
+ * @brief Make a channel's sample buffers now, for VADPCM, and keep them.
  *
  * Normally the mixer makes a channel's buffers lazily, the first time it plays
  * something, and remakes them whenever a waveform needs different ones (a
@@ -570,21 +570,22 @@ void mixer_ch_set_limits(int ch, int max_bits, float max_frequency, int max_buf_
  * free memory between blocks.
  *
  * A reserved channel's buffers are made here, once, the size #mixer_ch_play
- * would make for @p like, and are then never freed or remade until
- * #mixer_close: any waveform that fits them plays in them, and one that
- * doesn't stops with an assertion that says which channel. A stereo VADPCM
- * waveform reserves @p ch and @p ch+1 (it plays as two mono rings).
+ * would make for VADPCM (as audioconv64 makes it) with this many channels, at
+ * up to the channel's frequency limit (#mixer_ch_set_limits; by default the
+ * output rate). They're then never freed or remade until #mixer_close: a
+ * waveform that fits them plays in them, and one that doesn't (PCM, say, or
+ * stereo on a channel reserved for mono) stops with an assertion that says
+ * which channel. Stereo reserves @p ch and @p ch+1 (stereo VADPCM plays as
+ * two mono rings).
  *
- * Call it at startup, after #mixer_init, while nothing plays. #mixer_ch_set_limits
- * can't be called on a reserved channel afterwards (its buffers are sized from
- * the limits at the time of the reservation).
+ * Call it at startup, after #mixer_init and any #mixer_ch_set_limits for the
+ * channel, while nothing plays. #mixer_ch_set_limits can't be called on a
+ * reserved channel afterwards.
  *
- * @param[in]   ch      Channel index
- * @param[in]   like    A waveform as large as the channel will ever play
- *                      (the same format, channels and codec, at the highest
- *                      frequency); it can be closed afterwards.
+ * @param[in]   ch          Channel index
+ * @param[in]   channels    1 (mono) or 2 (stereo)
  */
-void mixer_ch_reserve(int ch, waveform_t *like);
+void mixer_ch_reserve_vadpcm(int ch, int channels);
 
 /**
  * @brief Throttle the mixer by specifying the maximum number of samples

@@ -13,6 +13,8 @@
 #include "rspq.h"
 #include "debug.h"
 #include "samplebuffer.h"
+#include "wav64.h"
+#include "wav64_vadpcm_internal.h"   // the VADPCM decoder's state, for #mixer_ch_reserve_vadpcm
 #include "audio.h"
 #include "n64sys.h"
 #include "interrupt.h"
@@ -228,7 +230,7 @@ typedef struct {
 	int max_bits;           ///< Maximum number of bits per channel
 	float max_frequency;    ///< Maximum frequency
 	int max_buf_sz;         ///< Maximum sample buffer size (bytes)
-	bool reserved;          ///< Buffers made by #mixer_ch_reserve: never freed or remade until #mixer_close
+	bool reserved;          ///< Buffers made by #mixer_ch_reserve_vadpcm: never freed or remade until #mixer_close
 } channel_limit_t;
 
 /** @brief A mixer event (synchronized with sample playback) */
@@ -437,11 +439,40 @@ static void mixer_poll_barrier(void)
 	__mixer_round_wait(Mixer.poll_round[Mixer.poll_count % MIXER_POLL_LOOKAHEAD]);
 }
 
-static int mixer_calc_buffer_size(int ch, waveform_t *wave)
+/**
+ * @brief What a channel's sample buffers are sized by: a waveform's shape.
+ *
+ * #mixer_ch_play takes it from the waveform it plays (#mixer_wave_shape);
+ * #mixer_ch_reserve_vadpcm says it outright. Either way the same arithmetic
+ * sizes the buffers (#mixer_buffer_sizes).
+ */
+typedef struct {
+	bool vadpcm;            ///< VADPCM, decoded in the mixer (or PCM)
+	int channels;           ///< 1 or 2
+	int bits;               ///< PCM: bits per sample
+	int frame_bytes;        ///< VADPCM: one compressed frame (16 samples), in bytes
+	int append_units;       ///< Block codecs: units appended at a time (#waveform_t::append_units)
+	int state_size;         ///< The codec's state, in bytes (#waveform_t::state_size)
+} mixer_buffer_shape_t;
+
+static mixer_buffer_shape_t mixer_wave_shape(waveform_t *wave)
 {
 	bool vadpcm = wave->format == WAVEFORM_FORMAT_VADPCM;
-	int ub = vadpcm ? mixer_vadpcm_frame_bytes(wave)
-		: (Mixer.limits[ch].max_bits / 8) * wave->channels;
+	return (mixer_buffer_shape_t){
+		.vadpcm = vadpcm,
+		.channels = wave->channels,
+		.bits = wave->bits,
+		.frame_bytes = vadpcm ? mixer_vadpcm_frame_bytes(wave) : 0,
+		.append_units = wave->append_units,
+		.state_size = wave->state_size,
+	};
+}
+
+static int mixer_calc_buffer_size(int ch, const mixer_buffer_shape_t *shape)
+{
+	bool vadpcm = shape->vadpcm;
+	int ub = vadpcm ? shape->frame_bytes
+		: (Mixer.limits[ch].max_bits / 8) * shape->channels;
 
 	int64_t out_samples = __mixer_inflight_samples();
 	int64_t nsamples = (int64_t)ceilf((float)out_samples *
@@ -460,7 +491,7 @@ static int mixer_calc_buffer_size(int ch, waveform_t *wave)
 	// top of everything above. The mirrored tail is also enlarged to cover a
 	// whole frame (see #samplebuffer_t::margin_units); that extra is allocated
 	// by the caller (#mixer_ch_play), not here.
-	int f = wave->append_units;
+	int f = shape->append_units;
 	if (f > SAMPLEBUFFER_MARGIN_UNITS)
 		nunits += f;
 
@@ -484,27 +515,21 @@ static int mixer_calc_buffer_size(int ch, waveform_t *wave)
 	return size;
 }
 
-/** Mirrored-tail size in bytes for a waveform (see #samplebuffer_t::margin_units). */
-static int mixer_margin_bytes(waveform_t *wave, int ub)
-{
-	return samplebuffer_margin_units(wave->append_units) * ub;
-}
-
 /**
- * @brief The sample buffer @p ch needs to play @p wave, and its state, in bytes.
+ * @brief The sample buffer @p ch needs for a waveform of this shape, and its
+ * state, in bytes: the ring and its mirrored tail (#samplebuffer_t::margin_units).
  *
  * For stereo VADPCM, @p size is each of the two rings (ch and ch+1).
  */
-static void mixer_buffer_sizes(int ch, waveform_t *wave, int *size, int *state_size)
+static void mixer_buffer_sizes(int ch, const mixer_buffer_shape_t *shape, int *size, int *state_size)
 {
-	bool vadpcm = wave->format == WAVEFORM_FORMAT_VADPCM;
-	bool stereo_vadpcm = vadpcm && wave->channels == 2;
-	int sz = ROUND_UP(mixer_calc_buffer_size(ch, wave), 16);
-	int ub = vadpcm ? mixer_vadpcm_frame_bytes(wave)
-		: ((wave->bits / 8) * (stereo_vadpcm ? 1 : wave->channels));
-	sz += mixer_margin_bytes(wave, ub);
+	bool stereo_vadpcm = shape->vadpcm && shape->channels == 2;
+	int sz = ROUND_UP(mixer_calc_buffer_size(ch, shape), 16);
+	int ub = shape->vadpcm ? shape->frame_bytes
+		: ((shape->bits / 8) * (stereo_vadpcm ? 1 : shape->channels));
+	sz += samplebuffer_margin_units(shape->append_units) * ub;
 	*size = ROUND_UP(sz, 16);
-	*state_size = ROUND_UP(wave->state_size, 16);
+	*state_size = ROUND_UP(shape->state_size, 16);
 }
 
 void mixer_set_vol(float vol) {
@@ -1055,13 +1080,14 @@ void mixer_ch_play(int ch, waveform_t *wave)
 	// interleaved buffer on the owner (STEREO_ALLOC). The ring on ch+1 belongs
 	// to this channel for as long as it keeps playing stereo VADPCM: ch+1
 	// cannot be played on its own while STEREO_SUB is set.
+	mixer_buffer_shape_t shape = mixer_wave_shape(wave);
 	bool was_stereo_vadpcm = !(c->flags & CH_FLAGS_RESIDENT) &&
 		(c->flags & (CH_FLAGS_VADPCM|CH_FLAGS_STEREO)) == (CH_FLAGS_VADPCM|CH_FLAGS_STEREO);
 	if (!resident && Mixer.limits[ch].reserved) {
-		// A reserved channel keeps the buffers made for it (#mixer_ch_reserve):
+		// A reserved channel keeps the buffers made for it (#mixer_ch_reserve_vadpcm):
 		// nothing is freed or made here, so check this waveform fits them.
 		int size, state_size;
-		mixer_buffer_sizes(ch, wave, &size, &state_size);
+		mixer_buffer_sizes(ch, &shape, &size, &state_size);
 		assertf(sbuf->capacity_bytes >= size && sbuf->state_size >= wave->state_size,
 			"mixer_ch_play: channel %d was reserved for a smaller waveform "
 			"(this one needs %d bytes and %d of state; it has %d and %d)",
@@ -1098,7 +1124,7 @@ void mixer_ch_play(int ch, waveform_t *wave)
 	// samples when a block codec is played later.
 	if (!resident && !Mixer.limits[ch].reserved && samplebuffer_is_inited(sbuf)) {
 		int need, need_state;
-		mixer_buffer_sizes(ch, wave, &need, &need_state);
+		mixer_buffer_sizes(ch, &shape, &need, &need_state);
 		if (sbuf->capacity_bytes < need || sbuf->state_size < wave->state_size) {
 			rspq_highpri_sync();
 			samplebuffer_close(sbuf);
@@ -1108,7 +1134,7 @@ void mixer_ch_play(int ch, waveform_t *wave)
 
 	if (!resident && !Mixer.limits[ch].reserved && !samplebuffer_is_inited(sbuf)) {
 		int size, state_size;
-		mixer_buffer_sizes(ch, wave, &size, &state_size);
+		mixer_buffer_sizes(ch, &shape, &size, &state_size);
 		void *ptr = malloc_uncached(size + state_size);
 		assertf(ptr, "Out of memory");
 		samplebuffer_init(sbuf, ptr, size, state_size);
@@ -1614,22 +1640,22 @@ void mixer_ch_set_limits(int ch, int max_bits, float max_frequency, int max_buf_
 	}
 }
 
-void mixer_ch_reserve(int ch, waveform_t *like)
+/** @brief Make @p ch's buffers now for waveforms of @p shape, and keep them. */
+static void mixer_ch_reserve_shape(int ch, const mixer_buffer_shape_t *shape)
 {
 	assert(ch >= 0 && ch < Mixer.num_channels);
 	assert(!mixer_ch_playing(ch));
 	assertf(!(Mixer.channels[ch].flags & CH_FLAGS_STEREO_SUB),
-		"mixer_ch_reserve: channel %d is the second half of a stereo pair", ch);
-	assertf(like->mem == NULL, "mixer_ch_reserve: a resident waveform plays without buffers");
-	bool stereo_vadpcm = like->format == WAVEFORM_FORMAT_VADPCM && like->channels == 2;
+		"mixer_ch_reserve_vadpcm: channel %d is the second half of a stereo pair", ch);
+	bool stereo_vadpcm = shape->vadpcm && shape->channels == 2;
 	if (stereo_vadpcm) {
-		assertf(ch + 1 < Mixer.num_channels, "mixer_ch_reserve: stereo VADPCM needs channel %d too", ch + 1);
+		assertf(ch + 1 < Mixer.num_channels, "mixer_ch_reserve_vadpcm: stereo needs channel %d too", ch + 1);
 		assert(!mixer_ch_playing(ch + 1));
 	}
 
-	// The same sizes mixer_ch_play would make for this waveform.
+	// The same sizes mixer_ch_play makes for a waveform of this shape.
 	int size, state_size;
-	mixer_buffer_sizes(ch, like, &size, &state_size);
+	mixer_buffer_sizes(ch, shape, &size, &state_size);
 
 	rspq_highpri_sync();
 	samplebuffer_close(&Mixer.ch_buf[ch]);
@@ -1650,9 +1676,26 @@ void mixer_ch_reserve(int ch, waveform_t *like)
 		Mixer.channels[ch+1].wave_uuid = 0;
 		Mixer.limits[ch+1].reserved = true;
 		Mixer.channels[ch].flags |= CH_FLAGS_STEREO_ALLOC;
-	} else if (like->channels == 2) {
+	} else if (shape->channels == 2) {
 		Mixer.channels[ch].flags |= CH_FLAGS_STEREO_ALLOC;
 	}
+}
+
+void mixer_ch_reserve_vadpcm(int ch, int channels)
+{
+	assertf(channels == 1 || channels == 2, "mixer_ch_reserve_vadpcm: %d channels", channels);
+	// VADPCM as audioconv64 makes it: 4 bits a sample, so a frame of 16
+	// samples is 9 bytes (2-bit VADPCM's frames are smaller, and fit too),
+	// and wav64's VADPCM decoder state.
+	mixer_buffer_shape_t shape = {
+		.vadpcm = true,
+		.channels = channels,
+		.bits = 16,
+		.frame_bytes = VADPCM_FRAME_BYTES(4),
+		.append_units = 0,
+		.state_size = sizeof(wav64_state_vadpcm_t),
+	};
+	mixer_ch_reserve_shape(ch, &shape);
 }
 
 /** @brief Apply global volume (FX16) to a channel volume (FX15). */
