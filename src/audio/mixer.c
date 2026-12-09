@@ -228,6 +228,7 @@ typedef struct {
 	int max_bits;           ///< Maximum number of bits per channel
 	float max_frequency;    ///< Maximum frequency
 	int max_buf_sz;         ///< Maximum sample buffer size (bytes)
+	bool reserved;          ///< Buffers made by #mixer_ch_reserve: never freed or remade until #mixer_close
 } channel_limit_t;
 
 /** @brief A mixer event (synchronized with sample playback) */
@@ -487,6 +488,23 @@ static int mixer_calc_buffer_size(int ch, waveform_t *wave)
 static int mixer_margin_bytes(waveform_t *wave, int ub)
 {
 	return samplebuffer_margin_units(wave->append_units) * ub;
+}
+
+/**
+ * @brief The sample buffer @p ch needs to play @p wave, and its state, in bytes.
+ *
+ * For stereo VADPCM, @p size is each of the two rings (ch and ch+1).
+ */
+static void mixer_buffer_sizes(int ch, waveform_t *wave, int *size, int *state_size)
+{
+	bool vadpcm = wave->format == WAVEFORM_FORMAT_VADPCM;
+	bool stereo_vadpcm = vadpcm && wave->channels == 2;
+	int sz = ROUND_UP(mixer_calc_buffer_size(ch, wave), 16);
+	int ub = vadpcm ? mixer_vadpcm_frame_bytes(wave)
+		: ((wave->bits / 8) * (stereo_vadpcm ? 1 : wave->channels));
+	sz += mixer_margin_bytes(wave, ub);
+	*size = ROUND_UP(sz, 16);
+	*state_size = ROUND_UP(wave->state_size, 16);
 }
 
 void mixer_set_vol(float vol) {
@@ -1039,7 +1057,21 @@ void mixer_ch_play(int ch, waveform_t *wave)
 	// cannot be played on its own while STEREO_SUB is set.
 	bool was_stereo_vadpcm = !(c->flags & CH_FLAGS_RESIDENT) &&
 		(c->flags & (CH_FLAGS_VADPCM|CH_FLAGS_STEREO)) == (CH_FLAGS_VADPCM|CH_FLAGS_STEREO);
-	if (!resident && stereo_vadpcm) {
+	if (!resident && Mixer.limits[ch].reserved) {
+		// A reserved channel keeps the buffers made for it (#mixer_ch_reserve):
+		// nothing is freed or made here, so check this waveform fits them.
+		int size, state_size;
+		mixer_buffer_sizes(ch, wave, &size, &state_size);
+		assertf(sbuf->capacity_bytes >= size && sbuf->state_size >= wave->state_size,
+			"mixer_ch_play: channel %d was reserved for a smaller waveform "
+			"(this one needs %d bytes and %d of state; it has %d and %d)",
+			ch, size, state_size, sbuf->capacity_bytes, sbuf->state_size);
+		if (stereo_vadpcm) {
+			assertf(ch + 1 < Mixer.num_channels && Mixer.limits[ch+1].reserved &&
+				Mixer.ch_buf[ch+1].capacity_bytes >= size,
+				"mixer_ch_play: channel %d was reserved for mono; this waveform is stereo VADPCM", ch);
+		}
+	} else if (!resident && stereo_vadpcm) {
 		// Only reuse the pair if it was allocated as a pair and is still intact
 		// (mixer_ch_set_limits frees one ring of the pair, either of them).
 		if (!was_stereo_vadpcm || !samplebuffer_is_inited(sbuf) ||
@@ -1064,12 +1096,9 @@ void mixer_ch_play(int ch, waveform_t *wave)
 	// A channel that first played a raw/VADPCM SFX may hold a ring sized
 	// without Opus/ULC append headroom; keep that from wrapping onto RSP-live
 	// samples when a block codec is played later.
-	if (!resident && samplebuffer_is_inited(sbuf)) {
-		int need = ROUND_UP(mixer_calc_buffer_size(ch, wave), 16);
-		int ub = vadpcm ? mixer_vadpcm_frame_bytes(wave)
-			: ((wave->bits / 8) * (stereo_vadpcm ? 1 : wave->channels));
-		need += mixer_margin_bytes(wave, ub);
-		need = ROUND_UP(need, 16);
+	if (!resident && !Mixer.limits[ch].reserved && samplebuffer_is_inited(sbuf)) {
+		int need, need_state;
+		mixer_buffer_sizes(ch, wave, &need, &need_state);
 		if (sbuf->capacity_bytes < need || sbuf->state_size < wave->state_size) {
 			rspq_highpri_sync();
 			samplebuffer_close(sbuf);
@@ -1077,12 +1106,9 @@ void mixer_ch_play(int ch, waveform_t *wave)
 		}
 	}
 
-	if (!resident && !samplebuffer_is_inited(sbuf)) {
-		int size = ROUND_UP(mixer_calc_buffer_size(ch, wave), 16);
-		int ub = vadpcm ? mixer_vadpcm_frame_bytes(wave) : ((wave->bits / 8) * (stereo_vadpcm ? 1 : wave->channels));
-		size += mixer_margin_bytes(wave, ub);
-		size = ROUND_UP(size, 16);
-		int state_size = ROUND_UP(wave->state_size, 16);
+	if (!resident && !Mixer.limits[ch].reserved && !samplebuffer_is_inited(sbuf)) {
+		int size, state_size;
+		mixer_buffer_sizes(ch, wave, &size, &state_size);
 		void *ptr = malloc_uncached(size + state_size);
 		assertf(ptr, "Out of memory");
 		samplebuffer_init(sbuf, ptr, size, state_size);
@@ -1555,6 +1581,7 @@ void mixer_ch_set_limits(int ch, int max_bits, float max_frequency, int max_buf_
 	assert(max_buf_sz >= 0 && max_buf_sz % 8 == 0);
 	assert(ch >= 0 && ch < MIXER_MAX_CHANNELS);
 	assert(!mixer_ch_playing(ch));
+	assertf(!Mixer.limits[ch].reserved, "mixer_ch_set_limits: channel %d is reserved", ch);
 	tracef("mixer_ch_set_limits: ch=%d bits=%d maxfreq:%.2f bufsz:%d\n", ch, max_bits, max_frequency, max_buf_sz);
 
 	channel_limit_t newlimits = {
@@ -1584,6 +1611,47 @@ void mixer_ch_set_limits(int ch, int max_bits, float max_frequency, int max_buf_
 		// same waveform it already has.
 		Mixer.channels[ch].wave_uuid = 0;
 		Mixer.channels[ch].flags &= ~CH_FLAGS_STEREO_ALLOC;
+	}
+}
+
+void mixer_ch_reserve(int ch, waveform_t *like)
+{
+	assert(ch >= 0 && ch < Mixer.num_channels);
+	assert(!mixer_ch_playing(ch));
+	assertf(!(Mixer.channels[ch].flags & CH_FLAGS_STEREO_SUB),
+		"mixer_ch_reserve: channel %d is the second half of a stereo pair", ch);
+	assertf(like->mem == NULL, "mixer_ch_reserve: a resident waveform plays without buffers");
+	bool stereo_vadpcm = like->format == WAVEFORM_FORMAT_VADPCM && like->channels == 2;
+	if (stereo_vadpcm) {
+		assertf(ch + 1 < Mixer.num_channels, "mixer_ch_reserve: stereo VADPCM needs channel %d too", ch + 1);
+		assert(!mixer_ch_playing(ch + 1));
+	}
+
+	// The same sizes mixer_ch_play would make for this waveform.
+	int size, state_size;
+	mixer_buffer_sizes(ch, like, &size, &state_size);
+
+	rspq_highpri_sync();
+	samplebuffer_close(&Mixer.ch_buf[ch]);
+	void *ptr = malloc_uncached(size + state_size);
+	assertf(ptr, "Out of memory");
+	samplebuffer_init(&Mixer.ch_buf[ch], ptr, size, state_size);
+	Mixer.channels[ch].wave_uuid = 0;
+	Mixer.channels[ch].flags &= ~CH_FLAGS_STEREO_ALLOC;
+	Mixer.limits[ch].reserved = true;
+
+	if (stereo_vadpcm) {
+		// Stereo VADPCM plays as two mono rings; the second has no state of
+		// its own (the pair's is on ch).
+		samplebuffer_close(&Mixer.ch_buf[ch+1]);
+		void *ptr_r = malloc_uncached(size);
+		assertf(ptr_r, "Out of memory");
+		samplebuffer_init(&Mixer.ch_buf[ch+1], ptr_r, size, 0);
+		Mixer.channels[ch+1].wave_uuid = 0;
+		Mixer.limits[ch+1].reserved = true;
+		Mixer.channels[ch].flags |= CH_FLAGS_STEREO_ALLOC;
+	} else if (like->channels == 2) {
+		Mixer.channels[ch].flags |= CH_FLAGS_STEREO_ALLOC;
 	}
 }
 

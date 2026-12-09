@@ -560,6 +560,33 @@ int mixer_play(waveform_t *wave, int priority);
 void mixer_ch_set_limits(int ch, int max_bits, float max_frequency, int max_buf_sz);
 
 /**
+ * @brief Make a channel's sample buffers now, sized for a waveform, and keep them.
+ *
+ * Normally the mixer makes a channel's buffers lazily, the first time it plays
+ * something, and remakes them whenever a waveform needs different ones (a
+ * stereo one after a mono one, say). Each of those allocations lands wherever
+ * the heap has room at that moment, and outlives whatever was being played:
+ * in a program whose screens allocate and free their memory, it can strand
+ * free memory between blocks.
+ *
+ * A reserved channel's buffers are made here, once, the size #mixer_ch_play
+ * would make for @p like, and are then never freed or remade until
+ * #mixer_close: any waveform that fits them plays in them, and one that
+ * doesn't stops with an assertion that says which channel. A stereo VADPCM
+ * waveform reserves @p ch and @p ch+1 (it plays as two mono rings).
+ *
+ * Call it at startup, after #mixer_init, while nothing plays. #mixer_ch_set_limits
+ * can't be called on a reserved channel afterwards (its buffers are sized from
+ * the limits at the time of the reservation).
+ *
+ * @param[in]   ch      Channel index
+ * @param[in]   like    A waveform as large as the channel will ever play
+ *                      (the same format, channels and codec, at the highest
+ *                      frequency); it can be closed afterwards.
+ */
+void mixer_ch_reserve(int ch, waveform_t *like);
+
+/**
  * @brief Throttle the mixer by specifying the maximum number of samples
  * @preview
  *        it can generate.
